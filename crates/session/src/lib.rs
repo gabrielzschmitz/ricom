@@ -1519,6 +1519,10 @@ impl App {
             C::SetAnim { category, effect, params } => self.set_anim(&category, &effect, &params),
             C::GetAnim => self.get_anim(),
             C::Unredir { enable } => self.set_unredir(enable),
+            C::CaptureTarget => {
+                let target = if self.redirected { self.overlay } else { self.x.root };
+                Reply::Text(format!("{target:#x}"))
+            }
             C::Font { path, size } => self.set_font_cmd(path, size),
             C::Quit => {
                 tracing::info!("quit requested via control channel");

@@ -83,6 +83,9 @@ pub enum Command {
         #[serde(default)]
         enable: Option<bool>,
     },
+    /// Return drawable ID for screen capture: compositor overlay while redirected,
+    /// root window while a fullscreen client bypasses compositing.
+    CaptureTarget,
     /// Live-swap the on-screen-text font (session-only; a `Reload`/SIGHUP reverts to
     /// the config `[font]`). `path` is a `.ttf`/`.otf` (empty or unusable ⇒ on-screen
     /// text is disabled). `size` overrides the global size multiplier; `None` keeps the

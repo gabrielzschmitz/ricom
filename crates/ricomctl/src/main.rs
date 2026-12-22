@@ -30,6 +30,7 @@ COMMANDS:
     fps auto <state>  Auto-hop the HUD to a random corner every few min: on|off|toggle
     unredir <state>   Fullscreen compositor bypass: on (allow, perf default) |
                       off (always composite, so effects show) | toggle
+    capture-target    Print drawable ID for screen capture (composited output if active)
     list              List tracked windows
     get               Show each transition's (open|close|show|hide|move|tag|tag-in|tag-out|focus)
                       effect + params, current vs the compiled default
@@ -57,6 +58,7 @@ EXAMPLES:
     ricomctl set close drain turns=3
     ricomctl effects
     ricomctl unredir off
+    maim --window $(ricomctl capture-target)
     ricomctl font /usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf
     ricomctl reload
     ricomctl quit
@@ -150,6 +152,7 @@ fn parse_command(args: &[String]) -> Result<Command, Exit> {
             }
             None => return Err(Exit::Usage("unredir needs a state (on|off|toggle)\n".into())),
         },
+        "capture-target" => Command::CaptureTarget,
         "inspect" => {
             let w = a.next().ok_or_else(|| Exit::Usage("inspect needs a <win> id\n".into()))?;
             Command::Inspect { win: parse_win(w)? }
