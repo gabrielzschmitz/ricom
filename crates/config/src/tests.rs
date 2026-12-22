@@ -22,6 +22,27 @@ fn osd_defaults_and_parse() {
 }
 
 #[test]
+fn capture_exclude_parse() {
+    let c = Config::default();
+    assert!(!c.capture.enabled);
+    assert!(c.capture.exclude.is_empty());
+    assert_eq!(c.capture.poll_ms, 5);
+    let c: Config = toml::from_str(
+        "[capture]\nenabled = true\nexclude = [\"maim\", \"slop\"]\npoll_ms = 25\n",
+    )
+    .unwrap();
+    assert!(c.capture.enabled);
+    assert_eq!(c.capture.exclude, ["maim", "slop"]);
+    assert_eq!(c.capture.poll_ms, 25);
+    assert!(Config::default()
+        .validate()
+        .iter()
+        .all(|w| !w.starts_with("capture.exclude")));
+    let bad: Config = toml::from_str("[capture]\nexclude = [\"\"]\n").unwrap();
+    assert!(bad.validate().iter().any(|w| w.starts_with("capture.exclude")));
+}
+
+#[test]
 fn defaults_match_compiled_behaviour() {
     let c = Config::default();
     assert!(c.unredir);

@@ -19,6 +19,19 @@ fn dwm_tag_switch_offscreen_detection() {
 }
 
 #[test]
+fn capture_exclude_comm_matching() {
+    let exclude = ["maim".to_string(), "slop".to_string(), "gnome-screensh".to_string()];
+    assert!(capture_comm_matches("maim", &exclude));
+    assert!(capture_comm_matches("slop", &exclude));
+    assert!(capture_comm_matches("gnome-screensh", &exclude));
+    assert!(!capture_comm_matches("bash", &exclude));
+    assert!(!capture_comm_matches("maim2", &exclude));
+    assert_eq!(capture_poll_duration(0), Duration::from_millis(2));
+    assert_eq!(capture_poll_duration(10), Duration::from_millis(10));
+    assert_eq!(capture_poll_duration(5000), Duration::from_millis(1000));
+}
+
+#[test]
 fn caps_allow_gates_scale_shader_mesh() {
     // The seam invariant behind the XRender backend: session must not arm a primitive
     // the active backend can't render. A scaleless backend (XRender: no SetPictureTransform)

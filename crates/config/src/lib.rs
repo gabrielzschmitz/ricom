@@ -52,6 +52,10 @@ pub struct Config {
     pub osd: Osd,
     pub burn: Burn,
     pub font: Font,
+    /// Opt-in screenshot capture handling: unredirect while an excluded screenshot
+    /// tool runs so XGetImage-based tools (`maim`, `scrot`, `import`) read real
+    /// window pixels instead of the compositor overlay.
+    pub capture: Capture,
     /// Per-window override rules, applied in order (last match wins per field).
     /// Written as `[[rule]]` tables in TOML.
     #[serde(rename = "rule")]
@@ -192,6 +196,28 @@ pub enum BackendKind {
     #[default]
     Gl,
     Xrender,
+}
+
+/// Screenshot capture exclusion. When `enabled` and any running process
+/// `comm` matches `exclude`, ricom unredirects the screen until that process
+/// exits. `maim` without `--select` maps no window, so process detection is
+/// needed to catch full-screen captures too. `poll_ms` sets the check interval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Capture {
+    pub enabled: bool,
+    pub exclude: Vec<String>,
+    pub poll_ms: u64,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            exclude: Vec::new(),
+            poll_ms: 5,
+        }
+    }
 }
 
 /// Inactive-window dimming: unfocused windows fade toward transparent so the
@@ -873,6 +899,7 @@ impl Default for Config {
             osd: Osd::default(),
             burn: Burn::default(),
             font: Font::default(),
+            capture: Capture::default(),
             rules: Vec::new(),
         }
     }
@@ -1324,6 +1351,11 @@ impl Config {
                 "fps.auto_move_avoid lists all four corners — the HUD auto-move will never hop"
                     .to_string(),
             );
+        }
+        for name in &self.capture.exclude {
+            if name.is_empty() || name.contains('/') {
+                warns.push(format!("capture.exclude: invalid process name {name:?} (ignored)"));
+            }
         }
         warns
     }

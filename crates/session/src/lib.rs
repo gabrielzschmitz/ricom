@@ -811,8 +811,10 @@ pub struct App {
     /// have unredirected + unmapped the overlay so a fullscreen window bypasses
     /// the compositor (unredir-if-possible).
     redirected: bool,
-    /// Hold compositing on while screenshot tools read the rendered overlay.
-    capture_force_redirect: bool,
+    /// Unredirect while a configured screenshot tool runs so XGetImage sees real windows.
+    capture_excluded: bool,
+    /// Periodic `/proc` scanner for [capture].exclude; `None` when disabled.
+    capture_timer: Option<RegistrationToken>,
     /// calloop handle, kept so event handlers can (re)arm the fade frame clock.
     loop_handle: Option<LoopHandle<'static, App>>,
     /// calloop stop handle: a shutdown request (SIGTERM/SIGINT, or `ricomctl quit`)
@@ -969,7 +971,8 @@ impl App {
             anim_damage: HashMap::new(),
             damage_history: VecDeque::new(),
             redirected: false,
-            capture_force_redirect: false,
+            capture_excluded: false,
+            capture_timer: None,
             loop_handle: None,
             loop_signal: None,
             frame_timer: None,
@@ -1082,6 +1085,7 @@ impl App {
                     cfg.default_opacity != self.config.default_opacity || cfg.rules != self.config.rules;
                 let dim_changed = cfg.dim != self.config.dim || cfg.rules != self.config.rules;
                 let font_changed = cfg.font != self.config.font;
+                let capture_changed = cfg.capture != self.config.capture;
                 self.config = cfg;
                 log_config_warnings(&self.config);
                 if let Some(b) = self.backend.as_mut() {
@@ -1104,6 +1108,9 @@ impl App {
                 // unrelated reload doesn't reset the countdown.
                 if self.automove_timer.is_some() != self.config.fps.auto_move {
                     self.set_automove(self.config.fps.auto_move);
+                }
+                if capture_changed {
+                    self.set_capture_timer();
                 }
                 // Changed default_opacity/rules: re-target every window's opacity
                 // (blur/shadow/corner re-resolve on the repaint below).
@@ -1324,6 +1331,8 @@ impl App {
 
         // Auto-hop: arm the periodic HUD corner-mover if enabled in the config.
         self.set_automove(self.config.fps.auto_move);
+        // Screenshot exclusion: arm the periodic process scanner if configured.
+        self.set_capture_timer();
 
         // Prime the pump: setup already flushed, which may have buffered events
         // inside x11rb that will never re-trigger the fd watch. Drain them (and
@@ -1522,11 +1531,6 @@ impl App {
             C::SetAnim { category, effect, params } => self.set_anim(&category, &effect, &params),
             C::GetAnim => self.get_anim(),
             C::Unredir { enable } => self.set_unredir(enable),
-            C::CaptureTarget => {
-                let target = if self.redirected { self.overlay } else { self.x.root };
-                Reply::Text(format!("{target:#x}"))
-            }
-            C::Capture { enable } => self.set_capture_forced(enable),
             C::Font { path, size } => self.set_font_cmd(path, size),
             C::Quit => {
                 tracing::info!("quit requested via control channel");
@@ -1558,24 +1562,6 @@ impl App {
             if on { "on (fullscreen may bypass)" } else { "off (always compositing)" },
             if self.redirected { "compositing now" } else { "fullscreen bypass now" },
         ))
-    }
-
-    /// Temporarily suppress fullscreen bypass during screenshot capture.
-    fn set_capture_forced(&mut self, enable: bool) -> proto::Reply {
-        if self.capture_force_redirect == enable {
-            return proto::Reply::Ok;
-        }
-        self.capture_force_redirect = enable;
-        self.update_redirection();
-        match self.x.sync() {
-            Ok(()) => proto::Reply::Ok,
-            Err(e) => {
-                tracing::error!("capture redirection sync failed: {e:#}");
-                self.capture_force_redirect = !enable;
-                self.update_redirection();
-                proto::Reply::Error(format!("capture redirection failed: {e:#}"))
-            }
-        }
     }
 
     /// Live-swap the on-screen-text font (session-only; a `Reload`/SIGHUP reverts to the
@@ -2587,6 +2573,67 @@ impl App {
         }
     }
 
+    /// Arm or disarm the periodic screenshot-tool scanner to match `[capture]`.
+    fn set_capture_timer(&mut self) {
+        if let Some(tok) = self.capture_timer.take()
+            && let Some(h) = self.loop_handle.clone()
+        {
+            h.remove(tok);
+        }
+        if !self.config.capture.enabled || self.config.capture.exclude.is_empty() {
+            if self.capture_excluded {
+                self.capture_excluded = false;
+                self.update_redirection();
+            }
+            return;
+        }
+        let Some(handle) = self.loop_handle.clone() else { return };
+        let interval = capture_poll_duration(self.config.capture.poll_ms);
+        let tok = handle.insert_source(
+            Timer::from_duration(interval),
+            |_deadline, _meta, app: &mut App| {
+                app.poll_capture_exclude();
+                TimeoutAction::ToDuration(capture_poll_duration(app.config.capture.poll_ms))
+            },
+        );
+        match tok {
+            Ok(t) => self.capture_timer = Some(t),
+            Err(e) => tracing::error!("insert capture timer: {e}"),
+        }
+    }
+
+    /// Check `/proc` for any excluded screenshot tool and switch redirection on change.
+    fn poll_capture_exclude(&mut self) {
+        let active = self.capture_tool_active();
+        if active != self.capture_excluded {
+            tracing::info!(active, "capture exclude");
+            self.capture_excluded = active;
+            self.update_redirection();
+        }
+    }
+
+    fn capture_tool_active(&self) -> bool {
+        if !self.config.capture.enabled || self.config.capture.exclude.is_empty() {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+                continue;
+            };
+            if capture_comm_matches(comm.trim(), &self.config.capture.exclude) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Advance the OSD toast one frame; returns what it did this tick. `In`/`Out`
     /// are moving (need a repaint); `Hold` just counts down (no repaint).
     fn advance_osd(&mut self, dt: f64) -> OsdTick {
@@ -3059,8 +3106,10 @@ impl App {
     /// topmost window is small (e.g. a corner overlay) this is false, so we keep
     /// compositing — which is exactly the case that would otherwise tear.
     fn should_unredirect(&self) -> bool {
-        if self.capture_force_redirect {
-            return false;
+        // A configured screenshot tool is running: hand the screen straight to X so
+        // XGetImage-based capture reads real window pixels, not the GL overlay.
+        if self.capture_excluded {
+            return true;
         }
         // Config can disable unredir entirely: always composite, even a lone
         // fullscreen window (never step aside to let it page-flip).
@@ -3137,6 +3186,9 @@ impl App {
         }
         let _ = self.x.unmap_window(self.overlay);
         let _ = self.x.flush();
+        // Round-trip so unredirect + unmap have landed before a screenshot tool's
+        // XGetImage reads the root window.
+        let _ = self.x.sync();
         self.redirected = false;
         tracing::info!("unredirected — fullscreen bypass");
     }
@@ -3644,6 +3696,15 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Linux `/proc/<pid>/comm` names are truncated to 15 bytes; exclude entries match exactly.
+fn capture_comm_matches(comm: &str, exclude: &[String]) -> bool {
+    exclude.iter().any(|name| name == comm)
+}
+
+fn capture_poll_duration(ms: u64) -> Duration {
+    Duration::from_millis(ms.clamp(2, 1000))
 }
 
 #[cfg(test)]
