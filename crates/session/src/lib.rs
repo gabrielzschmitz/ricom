@@ -411,6 +411,17 @@ fn mesh_bbox(verts: &[[f32; 4]], pad: f32) -> Rect {
     )
 }
 
+/// Pixel-aligned outer window rect `[x, y, w, h]`, expanded for its shadow.
+fn shadow_rect(rect: [f32; 4], shadow: i32) -> Rect {
+    let [x, y, w, h] = rect;
+    Rect::new(
+        x.floor() as i32 - shadow,
+        y.floor() as i32 - shadow,
+        (x + w).ceil() as i32 + shadow,
+        (y + h).ceil() as i32 + shadow,
+    )
+}
+
 /// Direction for the HUD move hotkeys (a modifier + an arrow key).
 #[derive(Clone, Copy)]
 enum Move {
@@ -3322,16 +3333,19 @@ impl App {
                     window = e.window, x = e.x, y = e.y, w = e.width, h = e.height,
                     above = e.above_sibling, resized, "configure"
                 );
-                // Capture the OLD outer rect before `configure` overwrites it — the
-                // wobble mesh lags from here toward the new geometry. Only a mapped,
-                // non-closing window wobbles (skips create-time placement + fade-outs).
+                // Capture geometry and mesh bounds before configure overwrites them.
+                // Damage needs both old and new footprints to erase the vacated area.
                 let old_wobble = self.windows.get(e.window).map(|w| {
                     (
                         self.outer_rect(w),
                         w.is_mapped() && !w.closing,
                         w.fade.is_animating() || w.translate.is_animating() || w.wobble.is_some(),
+                        w.wobble.is_some(),
+                        w.wobble.as_ref().map(|mesh| mesh.bounds(WOBBLE_PAD)),
                     )
                 });
+                let old_order: Vec<_> = self.windows.iter_bottom_to_top().map(|w| w.id).collect();
+                let was_redirected = self.redirected;
                 self.windows
                     .configure(e.window, e.x, e.y, e.width, e.height, e.border_width, above);
                 // Move/resize wobble: if the resolved `move` spec has a wobble block,
@@ -3350,13 +3364,14 @@ impl App {
                         )),
                         _ => None,
                     });
-                let move_animating = old_wobble.is_some_and(|(_, _, active)| active);
+                let move_animating = old_wobble.is_some_and(|(_, _, active, _, _)| active);
                 let mv = old_wobble
-                    .filter(|&(_, animatable, _)| animatable)
-                    .and_then(|(old_rect, _, _)| {
+                    .filter(|&(_, animatable, _, _, _)| animatable)
+                    .and_then(|(old_rect, _, _, _, _)| {
                         let new_rect = self.windows.get(e.window).map(|w| self.outer_rect(w))?;
                         (new_rect != old_rect).then_some((old_rect, new_rect))
                     });
+                let wobble_active = old_wobble.is_some_and(|(_, _, _, active, _)| active);
                 let root_width = self.x.root_width as f32;
                 let tag_entry = mv.is_some_and(|(old, new)| {
                     horizontally_offscreen(old, root_width) && !horizontally_offscreen(new, root_width)
@@ -3377,7 +3392,7 @@ impl App {
                 {
                     self.ensure_frame_timer();
                 } else if !tag_transition
-                    && !move_animating
+                    && (!move_animating || wobble_active)
                     && self.redirected
                     && self.caps.mesh // a mesh-less backend (XRender) can't wobble; skip (window just moves)
                     && let Some((spring, friction)) = wobble
@@ -3408,7 +3423,36 @@ impl App {
                 if self.redirected && resized && self.gfx.contains_key(&e.window) {
                     self.rebind_pixmap(e.window);
                 }
-                self.damage_full();
+                let new_order: Vec<_> = self.windows.iter_bottom_to_top().map(|w| w.id).collect();
+                if old_wobble.is_none() || old_order != new_order || was_redirected != self.redirected {
+                    self.damage_full();
+                } else {
+                    let shadow = self.config.shadow.radius.ceil() as i32;
+                    if let Some((old_rect, _, _, _, old_mesh)) = old_wobble {
+                        self.frame_damage.add_rect(shadow_rect(old_rect, shadow));
+                        if let Some([x1, y1, x2, y2]) = old_mesh {
+                            self.frame_damage.add_rect(Rect::new(
+                                x1.floor() as i32,
+                                y1.floor() as i32,
+                                x2.ceil() as i32,
+                                y2.ceil() as i32,
+                            ));
+                        }
+                    }
+                    if let Some(w) = self.windows.get(e.window) {
+                        self.frame_damage.add_rect(shadow_rect(self.outer_rect(w), shadow));
+                        if let Some(mesh) = &w.wobble {
+                            let [x1, y1, x2, y2] = mesh.bounds(WOBBLE_PAD);
+                            self.frame_damage.add_rect(Rect::new(
+                                x1.floor() as i32,
+                                y1.floor() as i32,
+                                x2.ceil() as i32,
+                                y2.ceil() as i32,
+                            ));
+                        }
+                    }
+                    self.dirty = true;
+                }
             }
             Event::ReparentNotify(e) if e.parent != self.x.root => {
                 tracing::debug!(window = e.window, parent = e.parent, "reparent (off-root)");

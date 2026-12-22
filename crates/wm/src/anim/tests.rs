@@ -143,17 +143,14 @@ fn wobble_at_rest_is_settled() {
 }
 
 #[test]
-fn wobble_translate_settles_to_target_grid() {
+fn wobble_translation_keeps_mesh_attached_to_window() {
     let mut wob = Wobble::new([0.0, 0.0, 100.0, 100.0], K, C);
     wob.retarget([40.0, 25.0, 100.0, 100.0]); // pure move
-    assert!(wob.advance(1.0 / 60.0)); // now lagging -> animating
-    let steps = run_to_rest(&mut wob);
-    assert!(steps > 0 && steps < 1200, "unreasonable settle time: {steps} steps");
-    // Snapped exactly to the translated anchor grid.
     let v = wob.vertices();
     let last = v.len() - 1;
     assert!((v[0][0] - 40.0).abs() < 1e-3 && (v[0][1] - 25.0).abs() < 1e-3);
     assert!((v[last][0] - 140.0).abs() < 1e-3 && (v[last][1] - 125.0).abs() < 1e-3);
+    assert!(!wob.advance(1.0 / 60.0)); // pure translation creates no lag or jiggle
 }
 
 #[test]
@@ -178,16 +175,16 @@ fn wobble_survives_a_huge_move() {
 
 #[test]
 fn wobble_actually_wobbles_before_settling() {
-    // Underdamped: at least one point should overshoot past its anchor.
+    // Pure translation follows the window; resize still excites the springs.
     let mut wob = Wobble::new([0.0, 0.0, 100.0, 100.0], K, C);
-    wob.retarget([0.0, 60.0, 100.0, 100.0]); // move down by 60
+    wob.retarget([0.0, 0.0, 100.0, 160.0]); // grow vertically
     let mut overshot = false;
     for _ in 0..600 {
         if !wob.advance(1.0 / 60.0) {
             break;
         }
-        // Top-left corner anchor is y=60; overshoot means a point passes y>60.
-        if wob.vertices().iter().any(|v| v[1] > 60.5) {
+        // Bottom row anchors are y=160; overshoot means a point passes below them.
+        if wob.vertices().iter().any(|v| v[1] > 160.5) {
             overshot = true;
         }
     }

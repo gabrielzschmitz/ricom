@@ -240,11 +240,15 @@ impl Wobble {
         Wobble { pts, target: rect, spring: spring.max(0.0), friction: friction.max(0.0) }
     }
 
-    /// Aim the anchors at a new outer rect. The control points keep their current
-    /// positions, so they now lag the anchors — the spring pulls them in and they
-    /// overshoot/jiggle into place (the wobble). Cheap to call on every
-    /// `ConfigureNotify` (a WM drag) or once per programmatic move.
+    /// Aim the anchors at a new outer rect. Translate control points with window
+    /// movement so the mesh stays attached; size changes still spring into place.
     pub fn retarget(&mut self, rect: [f32; 4]) {
+        let dx = rect[0] - self.target[0];
+        let dy = rect[1] - self.target[1];
+        for pt in &mut self.pts {
+            pt.pos[0] += dx;
+            pt.pos[1] += dy;
+        }
         self.target = rect;
     }
 

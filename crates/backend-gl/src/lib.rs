@@ -1123,11 +1123,17 @@ impl GlBackend {
         *slot = Some(BlurChain { w: sw, h: sh, levels });
     }
 
-    /// Frost the current overlay framebuffer into blur level 0: copy the whole
-    /// composited backdrop, then dual-Kawase down/up `passes` times. Returns the
-    /// blurred level-0 texture (for the frost draw), leaving the default
-    /// framebuffer + full viewport bound and blending re-enabled.
-    fn blur_backdrop(&self, sw: i32, sh: i32, passes: i32, offset: f32) -> Option<glow::NativeTexture> {
+    /// Frost the current overlay framebuffer into blur level 0 around `clip`:
+    /// copy the required backdrop and scissor each dual-Kawase pass to that area.
+    /// Returns the blurred level-0 texture, restoring default framebuffer state.
+    fn blur_backdrop(
+        &self,
+        sw: i32,
+        sh: i32,
+        passes: i32,
+        offset: f32,
+        clip: &[region::Rect],
+    ) -> Option<glow::NativeTexture> {
         self.ensure_blur_chain(sw, sh);
         let slot = self.blur.borrow();
         let chain = slot.as_ref()?;
@@ -1135,15 +1141,51 @@ impl GlBackend {
             return None;
         }
         let passes = passes.clamp(1, chain.levels.len() as i32 - 1) as usize;
+        let mut bounds = *clip.first()?;
+        for r in &clip[1..] {
+            bounds.x1 = bounds.x1.min(r.x1);
+            bounds.y1 = bounds.y1.min(r.y1);
+            bounds.x2 = bounds.x2.max(r.x2);
+            bounds.y2 = bounds.y2.max(r.y2);
+        }
+        // Conservatively include every down/up filter footprint and linear sample.
+        // All stage scissors use this expanded screen-space region at each mip size.
+        let margin =
+            ((offset.abs() * (1_u32 << (passes + 2)) as f32).ceil() as i32).min(sw.max(sh)) + 2;
+        bounds = region::Rect::new(
+            (bounds.x1 - margin).max(0),
+            (bounds.y1 - margin).max(0),
+            (bounds.x2 + margin).min(sw),
+            (bounds.y2 + margin).min(sh),
+        );
+        if bounds.is_empty() {
+            return None;
+        }
         let gl = &self.gl;
+        let scissor = |level: &BlurLevel| {
+            let x1 = bounds.x1 * level.w / sw;
+            let x2 = (bounds.x2 * level.w + sw - 1) / sw;
+            let top = bounds.y1 * level.h / sh;
+            let bottom = (bounds.y2 * level.h + sh - 1) / sh;
+            (x1, level.h - bottom, x2 - x1, bottom - top)
+        };
         unsafe {
             gl.disable(glow::BLEND);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_vertex_array(Some(self.vao));
 
-            // Copy the composited overlay (the backdrop below this window) into level 0.
+            // Copy only the backdrop and filter support needed beneath this window.
             gl.bind_texture(glow::TEXTURE_2D, Some(chain.levels[0].tex));
-            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, sw, sh);
+            gl.copy_tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                bounds.x1,
+                sh - bounds.y2,
+                bounds.x1,
+                sh - bounds.y2,
+                bounds.width(),
+                bounds.height(),
+            );
 
             // Downsample 0 -> 1 -> ... -> passes.
             gl.use_program(Some(self.down_program));
@@ -1155,6 +1197,9 @@ impl GlBackend {
                 gl.bind_texture(glow::TEXTURE_2D, Some(src.tex));
                 gl.uniform_2_f32(self.d_halfpixel.as_ref(), 0.5 / src.w as f32, 0.5 / src.h as f32);
                 gl.uniform_1_f32(self.d_offset.as_ref(), offset);
+                let (x, y, w, h) = scissor(dst);
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(x, y, w, h);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
             // Upsample passes -> ... -> 1 -> 0 (blurred result ends up in level 0).
@@ -1167,9 +1212,13 @@ impl GlBackend {
                 gl.bind_texture(glow::TEXTURE_2D, Some(src.tex));
                 gl.uniform_2_f32(self.up_halfpixel.as_ref(), 0.5 / src.w as f32, 0.5 / src.h as f32);
                 gl.uniform_1_f32(self.up_offset.as_ref(), offset);
+                let (x, y, w, h) = scissor(dst);
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(x, y, w, h);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
             // Restore the overlay's default framebuffer + full viewport for the caller.
+            gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, sw, sh);
             gl.enable(glow::BLEND);
@@ -1555,7 +1604,7 @@ impl GlBackend {
             // run BEFORE the scissor test is enabled, or those passes get clipped).
             // Skipped while wobbling — the mesh path draws no frost.
             let frost = if blur && mesh.is_none() {
-                self.blur_backdrop(screen_w, screen_h, blur_passes, blur_radius)
+                self.blur_backdrop(screen_w, screen_h, blur_passes, blur_radius, clip)
             } else {
                 None
             };
