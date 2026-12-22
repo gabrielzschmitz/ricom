@@ -83,6 +83,16 @@ pub struct DisplayInfo {
 }
 
 impl XConn {
+    /// Round-trip through the X server so earlier requests have completed.
+    pub fn sync(&self) -> Result<()> {
+        self.conn
+            .get_input_focus()
+            .context("get_input_focus for sync")?
+            .reply()
+            .context("get_input_focus sync reply")?;
+        Ok(())
+    }
+
     /// Connect to the X server named by `$DISPLAY` (pure-Rust `RustConnection`).
     pub fn connect() -> Result<Self> {
         let (conn, screen_num) = x11rb::connect(None).context("connecting to the X server")?;

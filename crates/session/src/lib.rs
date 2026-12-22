@@ -811,6 +811,8 @@ pub struct App {
     /// have unredirected + unmapped the overlay so a fullscreen window bypasses
     /// the compositor (unredir-if-possible).
     redirected: bool,
+    /// Hold compositing on while screenshot tools read the rendered overlay.
+    capture_force_redirect: bool,
     /// calloop handle, kept so event handlers can (re)arm the fade frame clock.
     loop_handle: Option<LoopHandle<'static, App>>,
     /// calloop stop handle: a shutdown request (SIGTERM/SIGINT, or `ricomctl quit`)
@@ -967,6 +969,7 @@ impl App {
             anim_damage: HashMap::new(),
             damage_history: VecDeque::new(),
             redirected: false,
+            capture_force_redirect: false,
             loop_handle: None,
             loop_signal: None,
             frame_timer: None,
@@ -1523,6 +1526,7 @@ impl App {
                 let target = if self.redirected { self.overlay } else { self.x.root };
                 Reply::Text(format!("{target:#x}"))
             }
+            C::Capture { enable } => self.set_capture_forced(enable),
             C::Font { path, size } => self.set_font_cmd(path, size),
             C::Quit => {
                 tracing::info!("quit requested via control channel");
@@ -1554,6 +1558,24 @@ impl App {
             if on { "on (fullscreen may bypass)" } else { "off (always compositing)" },
             if self.redirected { "compositing now" } else { "fullscreen bypass now" },
         ))
+    }
+
+    /// Temporarily suppress fullscreen bypass during screenshot capture.
+    fn set_capture_forced(&mut self, enable: bool) -> proto::Reply {
+        if self.capture_force_redirect == enable {
+            return proto::Reply::Ok;
+        }
+        self.capture_force_redirect = enable;
+        self.update_redirection();
+        match self.x.sync() {
+            Ok(()) => proto::Reply::Ok,
+            Err(e) => {
+                tracing::error!("capture redirection sync failed: {e:#}");
+                self.capture_force_redirect = !enable;
+                self.update_redirection();
+                proto::Reply::Error(format!("capture redirection failed: {e:#}"))
+            }
+        }
     }
 
     /// Live-swap the on-screen-text font (session-only; a `Reload`/SIGHUP reverts to the
@@ -3037,6 +3059,9 @@ impl App {
     /// topmost window is small (e.g. a corner overlay) this is false, so we keep
     /// compositing — which is exactly the case that would otherwise tear.
     fn should_unredirect(&self) -> bool {
+        if self.capture_force_redirect {
+            return false;
+        }
         // Config can disable unredir entirely: always composite, even a lone
         // fullscreen window (never step aside to let it page-flip).
         if !self.config.unredir {
