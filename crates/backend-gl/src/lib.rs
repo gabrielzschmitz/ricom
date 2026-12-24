@@ -48,11 +48,13 @@ uniform sampler2D u_tex;
 uniform float u_opacity;              // whole-window opacity, 0..1
 uniform vec4 u_rect;                  // window rect x,y,w,h (px) — shared with the vertex shader
 uniform float u_corner;              // corner radius (px); 0 = square
+uniform int u_has_alpha;
 out vec4 frag;
 // Premultiplied-alpha output: paired with glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA)
 // over an opaque clear this yields  dst = rgb*a + dst*(1-a)  — straight "over".
 void main() {
-    float a = u_opacity;
+    vec4 src = texture(u_tex, v_tex);          // premultiplied X11 ARGB32 pixmap
+    float m = u_opacity;
     if (u_corner > 0.0) {
         // Rounded-box mask: fade alpha to 0 outside the rounded rectangle so the
         // corners reveal what's beneath. `d` is the signed distance outside it.
@@ -61,9 +63,13 @@ void main() {
         vec2 p = abs(v_tex * u_rect.zw - hs);
         float d = length(max(p - (hs - r), vec2(0.0))) - r;
         float aa = fwidth(d);
-        a *= 1.0 - smoothstep(-aa, aa, d);     // derivative-based AA (~2px)
+        m *= 1.0 - smoothstep(-aa, aa, d);     // derivative-based AA (~2px)
     }
-    frag = vec4(texture(u_tex, v_tex).rgb * a, a);
+    // Respect per-pixel window alpha: ARGB overlay windows (slop selection shade)
+    // are transparent outside their painted area, so opaque-black must not cover
+    // the desktop beneath them.
+    float a = (u_has_alpha != 0 ? src.a : 1.0) * m;
+    frag = vec4(src.rgb * m, a);
 }
 "#;
 
@@ -566,6 +572,7 @@ pub struct GlBackend {
     u_tex: Option<glow::NativeUniformLocation>,
     u_opacity: Option<glow::NativeUniformLocation>,
     u_corner: Option<glow::NativeUniformLocation>,
+    u_has_alpha: Option<glow::NativeUniformLocation>,
     // Wobble mesh program: its own VAO with a dynamic vertex VBO (re-uploaded each
     // frame from the spring sim) + a static triangle index EBO (built once).
     mesh_program: glow::NativeProgram,
@@ -746,7 +753,7 @@ impl GlBackend {
         };
 
         // Blit program + unit-quad VAO.
-        let (program, vao, u_rect, u_screen, u_tex, u_opacity, u_corner) = unsafe {
+        let (program, vao, u_rect, u_screen, u_tex, u_opacity, u_corner, u_has_alpha) = unsafe {
             let program = make_program(&gl, BLIT_VS, BLIT_FS)?;
             let vao = gl.create_vertex_array().map_err(|e| anyhow!("vao: {e}"))?;
             gl.bind_vertex_array(Some(vao));
@@ -766,6 +773,7 @@ impl GlBackend {
                 gl.get_uniform_location(program, "u_tex"),
                 gl.get_uniform_location(program, "u_opacity"),
                 gl.get_uniform_location(program, "u_corner"),
+                gl.get_uniform_location(program, "u_has_alpha"),
             )
         };
 
@@ -977,7 +985,7 @@ impl GlBackend {
 
         Ok(GlBackend {
             xlib, xdisplay, egl, display, surface, buffer_age_supported, context, gl,
-            program, vao, u_rect, u_screen, u_tex, u_opacity, u_corner,
+            program, vao, u_rect, u_screen, u_tex, u_opacity, u_corner, u_has_alpha,
             mesh_program, mesh_vao, mesh_vbo, mesh_index_count, m_screen, m_tex, m_opacity,
             shadow_program, s_rect, s_screen, s_inner, s_shadow, s_corner,
             down_program, d_src, d_halfpixel, d_offset,
@@ -1597,7 +1605,7 @@ impl GlBackend {
             if clip.is_empty() {
                 continue; // fully occluded — nothing visible to draw
             }
-            let &Quad { pixmap, x, y, w, h, opacity, shadow, blur, corner_radius } = quad;
+            let &Quad { pixmap, has_alpha, x, y, w, h, opacity, shadow, blur, corner_radius } = quad;
             let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
             let win_rect = region::Rect::from_xywh(x, y, w, h);
             // Frost the backdrop first (renders the offscreen blur pyramid — must
@@ -1848,6 +1856,7 @@ impl GlBackend {
                     self.gl.uniform_4_f32(self.u_rect.as_ref(), fx, fy, fw, fh);
                     self.gl.uniform_1_f32(self.u_opacity.as_ref(), opacity);
                     self.gl.uniform_1_f32(self.u_corner.as_ref(), corner_radius);
+                    self.gl.uniform_1_i32(self.u_has_alpha.as_ref(), i32::from(has_alpha));
                     self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 }
                 self.gl.disable(glow::SCISSOR_TEST);

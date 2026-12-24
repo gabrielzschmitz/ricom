@@ -24,6 +24,10 @@ fn capture_exclude_comm_matching() {
     assert!(capture_comm_matches("maim", &exclude));
     assert!(capture_comm_matches("slop", &exclude));
     assert!(capture_comm_matches("gnome-screensh", &exclude));
+    assert!(capture_is_selector("slop", b"slop\0"));
+    assert!(capture_is_selector("maim", b"maim\0--select\0"));
+    assert!(capture_is_selector("maim", b"maim\0-s\0"));
+    assert!(!capture_is_selector("maim", b"maim\0"));
     assert!(!capture_comm_matches("bash", &exclude));
     assert!(!capture_comm_matches("maim2", &exclude));
     assert_eq!(capture_poll_duration(0), Duration::from_millis(2));

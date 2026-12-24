@@ -231,6 +231,7 @@ fn composite_windows_test(opacity: f32) -> Result<()> {
                 let (qw, qh) = (w.width as i32 + 2 * bw, w.height as i32 + 2 * bw);
                 items.push(Quad {
                     pixmap: pm,
+                    has_alpha: false,
                     x: w.x as i32,
                     y: w.y as i32,
                     w: qw,
@@ -299,7 +300,7 @@ fn composite_burn_test() -> Result<()> {
                 let bw = w.border_width as i32;
                 let (qw, qh) = (w.width as i32 + 2 * bw, w.height as i32 + 2 * bw);
                 quads.push(Quad {
-                    pixmap: pm, x: w.x as i32, y: w.y as i32, w: qw, h: qh,
+                    pixmap: pm, has_alpha: false, x: w.x as i32, y: w.y as i32, w: qw, h: qh,
                     opacity: 1.0, shadow: false, blur: false, corner_radius: 0.0,
                 });
                 pixmaps.push(pm);

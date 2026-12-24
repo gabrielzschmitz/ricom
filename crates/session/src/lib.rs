@@ -192,6 +192,7 @@ fn wallpaper_draw(
     (!visible.is_empty()).then(|| WindowDraw {
         quad: Quad {
             pixmap,
+            has_alpha: false,
             x: 0,
             y: 0,
             w,
@@ -528,6 +529,8 @@ fn seed_rng() -> u64 {
 struct WinGfx {
     /// Named off-screen pixmap of the window's current contents (incl. border).
     pixmap: Option<u32>,
+    /// X drawable uses a 32-bit alpha visual.
+    has_alpha: bool,
     /// Damage object signalling when the window needs recompositing.
     damage: Option<u32>,
 }
@@ -813,6 +816,8 @@ pub struct App {
     redirected: bool,
     /// Unredirect while a configured screenshot tool runs so XGetImage sees real windows.
     capture_excluded: bool,
+    /// Keep GL compositing while `slop` displays its fullscreen transparent selector.
+    capture_selector_active: bool,
     /// Periodic `/proc` scanner for [capture].exclude; `None` when disabled.
     capture_timer: Option<RegistrationToken>,
     /// calloop handle, kept so event handlers can (re)arm the fade frame clock.
@@ -972,6 +977,7 @@ impl App {
             damage_history: VecDeque::new(),
             redirected: false,
             capture_excluded: false,
+            capture_selector_active: false,
             capture_timer: None,
             loop_handle: None,
             loop_signal: None,
@@ -2581,8 +2587,9 @@ impl App {
             h.remove(tok);
         }
         if !self.config.capture.enabled || self.config.capture.exclude.is_empty() {
-            if self.capture_excluded {
+            if self.capture_excluded || self.capture_selector_active {
                 self.capture_excluded = false;
+                self.capture_selector_active = false;
                 self.update_redirection();
             }
             return;
@@ -2604,21 +2611,24 @@ impl App {
 
     /// Check `/proc` for any excluded screenshot tool and switch redirection on change.
     fn poll_capture_exclude(&mut self) {
-        let active = self.capture_tool_active();
-        if active != self.capture_excluded {
-            tracing::info!(active, "capture exclude");
+        let (active, selector_active) = self.capture_processes_active();
+        if active != self.capture_excluded || selector_active != self.capture_selector_active {
+            tracing::info!(active, selector_active, "capture exclude");
             self.capture_excluded = active;
+            self.capture_selector_active = selector_active;
             self.update_redirection();
         }
     }
 
-    fn capture_tool_active(&self) -> bool {
+    fn capture_processes_active(&self) -> (bool, bool) {
         if !self.config.capture.enabled || self.config.capture.exclude.is_empty() {
-            return false;
+            return (false, false);
         }
         let Ok(entries) = std::fs::read_dir("/proc") else {
-            return false;
+            return (false, false);
         };
+        let mut excluded_active = false;
+        let mut selector_active = false;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
@@ -2627,11 +2637,14 @@ impl App {
             let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
                 continue;
             };
-            if capture_comm_matches(comm.trim(), &self.config.capture.exclude) {
-                return true;
+            let comm = comm.trim();
+            if capture_comm_matches(comm, &self.config.capture.exclude) {
+                excluded_active = true;
+                let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                selector_active |= capture_is_selector(comm, &args);
             }
         }
-        false
+        (excluded_active, selector_active)
     }
 
     /// Advance the OSD toast one frame; returns what it did this tick. `In`/`Out`
@@ -2674,7 +2687,8 @@ impl App {
         let pixmap = self.x.name_window_pixmap(win).map_err(|e| tracing::warn!("name pixmap {win}: {e}")).ok();
         let damage = self.x.create_damage(win).map_err(|e| tracing::warn!("create damage {win}: {e}")).ok();
         tracing::debug!(window = win, ?pixmap, ?damage, "acquire gfx");
-        if let Some(old) = self.gfx.insert(win, WinGfx { pixmap, damage }) {
+        let has_alpha = self.x.window_depth(win).is_ok_and(|depth| depth == 32);
+        if let Some(old) = self.gfx.insert(win, WinGfx { pixmap, has_alpha, damage }) {
             self.free_gfx(old);
         }
     }
@@ -2895,6 +2909,7 @@ impl App {
                 items.push((
                     Quad {
                         pixmap: pm,
+                        has_alpha: self.gfx.get(&w.id).is_some_and(|g| g.has_alpha),
                         x: qx,
                         y: qy,
                         w: qw,
@@ -3007,7 +3022,15 @@ impl App {
             // rect; a rounded one covers all but its (transparent) corner squares.
             // A wobbling window is *deforming*, so it never occludes (its rect is
             // unreliable) — draw everything beneath it.
-            if mesh.is_none() && burn.is_none() && spin.is_none() && ripple.is_none() && wave.is_none() && drain.is_none() && q.opacity >= 1.0 {
+            if mesh.is_none()
+                && burn.is_none()
+                && spin.is_none()
+                && ripple.is_none()
+                && wave.is_none()
+                && drain.is_none()
+                && !q.has_alpha
+                && q.opacity >= 1.0
+            {
                 let cr = q.corner_radius as i32;
                 if cr <= 0 {
                     covered.add_rect(rect);
@@ -3108,7 +3131,10 @@ impl App {
     fn should_unredirect(&self) -> bool {
         // A configured screenshot tool is running: hand the screen straight to X so
         // XGetImage-based capture reads real window pixels, not the GL overlay.
-        if self.capture_excluded {
+        // Keep compositing while a selection overlay (e.g. `slop`) is mapped: ARGB
+        // overlay windows render black when drawn straight to root, and maim stays
+        // alive waiting for slop. Unredirect as soon as that overlay disappears.
+        if self.capture_excluded && !self.capture_selector_active {
             return true;
         }
         // Config can disable unredir entirely: always composite, even a lone
@@ -3701,6 +3727,14 @@ impl App {
 /// Linux `/proc/<pid>/comm` names are truncated to 15 bytes; exclude entries match exactly.
 fn capture_comm_matches(comm: &str, exclude: &[String]) -> bool {
     exclude.iter().any(|name| name == comm)
+}
+
+fn capture_is_selector(comm: &str, cmdline: &[u8]) -> bool {
+    comm == "slop"
+        || (comm == "maim"
+            && cmdline
+                .split(|byte| *byte == 0)
+                .any(|arg| arg == b"--select" || arg == b"-s"))
 }
 
 fn capture_poll_duration(ms: u64) -> Duration {

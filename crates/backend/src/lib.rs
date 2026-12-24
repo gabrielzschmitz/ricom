@@ -80,6 +80,8 @@ impl Default for RenderParams {
 #[derive(Debug, Clone, Copy)]
 pub struct Quad {
     pub pixmap: u32,
+    /// X visual has per-pixel alpha (typically depth 32 ARGB).
+    pub has_alpha: bool,
     pub x: i32,
     pub y: i32,
     pub w: i32,

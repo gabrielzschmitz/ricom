@@ -468,6 +468,11 @@ impl XConn {
         Ok(attr.visual)
     }
 
+    /// X drawable depth; depth 32 visuals carry per-pixel alpha.
+    pub fn window_depth(&self, win: Window) -> Result<u8> {
+        Ok(self.conn.get_geometry(win)?.reply()?.depth)
+    }
+
     /// Make a window (the overlay) input-transparent — empty input shape — so
     /// pointer events pass through to the windows below.
     pub fn overlay_input_passthrough(&self, overlay: Window) -> Result<()> {

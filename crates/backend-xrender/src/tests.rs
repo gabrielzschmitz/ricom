@@ -13,6 +13,7 @@ fn wd(w: i32, h: i32, clip: Vec<region::Rect>) -> WindowDraw {
     WindowDraw {
         quad: Quad {
             pixmap: 0,
+            has_alpha: false,
             x: 0,
             y: 0,
             w,
